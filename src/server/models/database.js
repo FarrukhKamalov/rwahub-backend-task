@@ -1,4 +1,5 @@
 const { v4: uuidv4 } = require('uuid');
+const bcrypt = require('bcryptjs');
 
 // Mock database - in production, this would be replaced with a real database
 class MockDatabase {
@@ -330,9 +331,12 @@ class MockDatabase {
       {
         id: 'user1',
         email: 'john@example.com',
+        // demo account for email login
+        password: bcrypt.hashSync(process.env.DEMO_USER_PASSWORD || 'Password123!', 10),
+        walletAddress: null,
         name: 'John Smith',
         avatar: 'https://images.pexels.com/photos/614810/pexels-photo-614810.jpeg',
-        roles: ['seller'],
+        roles: ['buyer', 'seller'],
         kyc: {
           status: 'verified',
           documents: {

@@ -1,213 +1,97 @@
 const express = require('express');
 const router = express.Router();
-const jwt = require('jsonwebtoken');
-const bcrypt = require('bcryptjs');
 const db = require('../models/database');
 const { authLimiter } = require('../middleware/rateLimiting');
 const { authenticateToken } = require('../middleware/auth');
-const { validateUserRegistration, validateUserLogin } = require('../middleware/validation');
+const {
+  validateUserRegistration,
+  validateUserLogin,
+  validateWalletNonce,
+  validateWalletVerify
+} = require('../middleware/validation');
+const identity = require('../services/identityService');
+const { buildSession } = require('../services/tokenService');
+const { sendError } = require('../utils/httpErrors');
 
-function getJwtSecret() {
-  const secret = process.env.JWT_SECRET;
-  if (!secret || secret === 'fallback-secret') {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('JWT_SECRET must be configured');
-    }
-    return 'dev-only-insecure-secret';
-  }
-  return secret;
-}
-
-function signUserToken(user) {
-  return jwt.sign(
-    { userId: user.id, email: user.email, roles: user.roles || ['buyer'] },
-    getJwtSecret(),
-    { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
-  );
-}
-
-// Mock user for authentication (in production, this would be a real user database)
-const mockUser = {
-  id: 'user1',
-  email: 'demo@rwahub.com',
-  password: '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', // password: 'password'
-  name: 'Demo User',
-  roles: ['buyer', 'seller']
-};
-
-// Register new user
+// Register with email
 router.post('/register', authLimiter, validateUserRegistration, async (req, res) => {
   try {
-    const { email, password, name } = req.body;
-
-    // Validate required fields
-    if (!email || !password || !name) {
-      return res.status(400).json({ 
-        error: 'Missing required fields: email, password, name' 
-      });
+    const user = await identity.registerWithEmail(req.body);
+    if (!user) {
+      return sendError(res, 409, 'EMAIL_TAKEN', 'User already exists');
     }
-
-    // Check if user already exists
-    const existingUser = Array.from(db.users.values()).find(user => user.email === email);
-    if (existingUser) {
-      return res.status(400).json({ error: 'User already exists' });
-    }
-
-    // Hash password
-    const hashedPassword = await bcrypt.hash(password, 12);
-
-    // Create new user
-    const newUser = {
-      id: `user_${Date.now()}`,
-      email,
-      password: hashedPassword,
-      name,
-      roles: ['buyer'],
-      kyc: {
-        status: 'pending',
-        documents: {}
-      },
-      wallet: {
-        address: `0x${Math.random().toString(16).substr(2, 40)}`,
-        balance: 0,
-        currency: 'USDT'
-      },
-      stats: {
-        assetsListed: 0,
-        assetsSold: 0,
-        assetsBought: 0,
-        totalValue: 0,
-        rating: 0,
-        reviews: 0
-      },
-      createdAt: new Date(),
-      updatedAt: new Date()
-    };
-
-    // Store user (in production, save to database)
-    db.users.set(newUser.id, newUser);
-
-    // Generate JWT token
-    const token = signUserToken(newUser);
-
-    // Remove password from response
-    const { password: _, ...userResponse } = newUser;
-
-    res.status(201).json({
-      user: userResponse,
-      token,
-      message: 'User registered successfully'
-    });
+    res.status(201).json(buildSession(user, identity.toPublicUser(user)));
   } catch (error) {
     console.error('Error registering user:', error);
-    res.status(500).json({ error: 'Failed to register user' });
+    sendError(res, 500, 'INTERNAL_ERROR', 'Failed to register user');
   }
 });
 
-// Login user
+// Login with email
 router.post('/login', authLimiter, validateUserLogin, async (req, res) => {
   try {
-    const { email, password } = req.body;
-    const user = Array.from(db.users.values()).find((candidate) => candidate.email === email);
-    const passwordHash = user && user.password ? user.password : mockUser.password;
-    const isValidPassword = await bcrypt.compare(password, passwordHash);
-    if (!user || !user.password || !isValidPassword) {
-      return res.status(401).json({ error: 'Invalid credentials' });
+    const user = await identity.checkEmailLogin(req.body.email, req.body.password);
+    if (!user) {
+      return sendError(res, 401, 'INVALID_CREDENTIALS', 'Invalid email or password');
     }
-
-    const token = signUserToken(user);
-
-    // Remove password from response
-    const { password: _, ...userResponse } = user;
-
-    res.json({
-      user: userResponse,
-      token,
-      message: 'Login successful'
-    });
+    res.json(buildSession(user, identity.toPublicUser(user)));
   } catch (error) {
     console.error('Error logging in user:', error);
-    res.status(500).json({ error: 'Failed to login user' });
+    sendError(res, 500, 'INTERNAL_ERROR', 'Failed to login user');
   }
+});
+
+// Wallet login step 1: get a message to sign
+router.post('/wallet/nonce', authLimiter, validateWalletNonce, (req, res) => {
+  res.json(identity.createWalletNonce(req.body.address));
+});
+
+// Wallet login step 2: send the signature, get a token
+router.post('/wallet/verify', authLimiter, validateWalletVerify, (req, res) => {
+  const { user, error } = identity.checkWalletSignature(req.body.address, req.body.signature);
+  if (error === 'NONCE_EXPIRED') {
+    return sendError(res, 401, error, 'Nonce expired or already used, request a new one');
+  }
+  if (error) {
+    return sendError(res, 401, error, 'Signature does not match this address');
+  }
+  res.json(buildSession(user, identity.toPublicUser(user)));
+});
+
+// Current user (who the API thinks you are)
+router.get('/me', authenticateToken, (req, res) => {
+  const user = identity.findUserById(req.user.id);
+  res.json({ user: identity.toPublicUser(user) });
 });
 
 // Get current user profile
 router.get('/profile', authenticateToken, (req, res) => {
-  try {
-    const user = db.users.get(req.user.userId);
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-    const { password: _, ...userResponse } = user;
-    res.json(userResponse);
-  } catch (error) {
-    console.error('Error fetching user profile:', error);
-    res.status(500).json({ error: 'Failed to fetch user profile' });
-  }
+  const user = identity.findUserById(req.user.id);
+  res.json(identity.toPublicUser(user));
 });
 
 // Update user profile
 router.patch('/profile', authenticateToken, (req, res) => {
-  try {
-    const userId = req.user.userId;
-    const user = db.users.get(userId);
-    
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
+  const user = identity.findUserById(req.user.id);
+  const name = typeof req.body.name === 'string' ? req.body.name.trim() : undefined;
 
-    const allowedFields = ['name'];
-    const updates = {};
-    for (const field of allowedFields) {
-      if (req.body[field] !== undefined) {
-        updates[field] = req.body[field];
-      }
-    }
-
-    const updatedUser = {
-      ...user,
-      ...updates,
-      id: user.id,
-      email: user.email,
-      password: user.password,
-      roles: user.roles,
-      updatedAt: new Date()
-    };
-
-    db.users.set(userId, updatedUser);
-    
-    const { password: _, ...userResponse } = updatedUser;
-    res.json(userResponse);
-  } catch (error) {
-    console.error('Error updating user profile:', error);
-    res.status(500).json({ error: 'Failed to update user profile' });
+  if (name !== undefined && (name.length < 2 || name.length > 100)) {
+    return sendError(res, 400, 'VALIDATION_ERROR', 'Validation error', ['"name" must be 2-100 characters']);
   }
+
+  const updatedUser = {
+    ...user,
+    ...(name !== undefined && { name }),
+    updatedAt: new Date()
+  };
+  db.users.set(user.id, updatedUser);
+  res.json(identity.toPublicUser(updatedUser));
 });
 
-router.post('/refresh', authLimiter, (req, res) => {
-  try {
-    const { token } = req.body;
-
-    if (!token) {
-      return res.status(400).json({ error: 'Token required' });
-    }
-
-    jwt.verify(token, getJwtSecret(), (err, user) => {
-      if (err) {
-        return res.status(403).json({ error: 'Invalid token' });
-      }
-
-      const storedUser = db.users.get(user.userId);
-      if (!storedUser) {
-        return res.status(403).json({ error: 'Invalid token' });
-      }
-
-      res.json({ token: signUserToken(storedUser) });
-    });
-  } catch (error) {
-    console.error('Error refreshing token:', error);
-    res.status(500).json({ error: 'Failed to refresh token' });
-  }
+// Get a new token with the current one
+router.post('/refresh', authLimiter, authenticateToken, (req, res) => {
+  const user = identity.findUserById(req.user.id);
+  res.json(buildSession(user, identity.toPublicUser(user)));
 });
 
 // Logout (client-side token removal)

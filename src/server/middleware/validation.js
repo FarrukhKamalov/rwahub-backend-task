@@ -1,8 +1,5 @@
-const fs = require('fs');
-const crypto = require('crypto');
 const Joi = require('joi');
-const e = require('express');
-const { ValidationUtils } = require('../utils/common');
+const { sendError } = require('../utils/httpErrors');
 
 
 // Asset validation schemas
@@ -73,6 +70,42 @@ const assetUpdateSchema = Joi.object({
   auctionEndTime: Joi.date().greater('now').optional()
 });
 
+// create asset: no owner / status / isVerified here, server sets them
+const ASSET_CATEGORIES = ['real-estate', 'art', 'watches', 'jewelry', 'collectibles', 'vehicles', 'other'];
+const assetCreateSchema = Joi.object({
+  title: Joi.string().trim().min(3).max(200).required(),
+  description: Joi.string().trim().min(10).max(2000).required(),
+  category: Joi.string().valid(...ASSET_CATEGORIES).default('other'),
+  price: Joi.object({
+    amount: Joi.number().positive().required(),
+    currency: Joi.string().valid('USDT', 'ETH', 'BTC', 'USD').default('USDT')
+  }).required(),
+  tokenization: Joi.object({
+    type: Joi.string().valid('fractional', 'whole').required(),
+    totalTokens: Joi.number().integer().positive().required(),
+    availableTokens: Joi.number().integer().min(0).required(),
+    pricePerToken: Joi.number().positive().required()
+  }).optional(),
+  listingType: Joi.string().valid('fixed', 'auction', 'swap').default('fixed'),
+  imageUrl: Joi.string().uri().allow('').optional(),
+  images: Joi.array().items(Joi.string().uri()).max(20).default([]),
+  tokenId: Joi.string().max(100).optional()
+});
+
+// wallet login
+const ethAddress = Joi.string().pattern(/^0x[a-fA-F0-9]{40}$/).messages({
+  'string.pattern.base': 'address must be a 0x-prefixed 20-byte hex address'
+});
+const walletNonceSchema = Joi.object({
+  address: ethAddress.required()
+});
+const walletVerifySchema = Joi.object({
+  address: ethAddress.required(),
+  signature: Joi.string().pattern(/^0x[a-fA-F0-9]{130}$/).required().messages({
+    'string.pattern.base': 'signature must be a 65-byte hex signature'
+  })
+});
+
 // User validation schemas
 const userRegistrationSchema = Joi.object({
   email: Joi.string().email().required(),
@@ -123,110 +156,37 @@ const validatorApplicationSchema = Joi.object({
   }).required()
 });
 
-// Validation middleware functions
+// Validation middleware
 const validateOptions = { abortEarly: false, stripUnknown: true };
-
-const validateAsset = (req, res, next) => {
-  const { error, value } = assetSchema.validate(req.body, validateOptions);
-  if (error) {
-    return res.status(400).json({ 
-      error: 'Validation error', 
-      details: error.details.map(detail => detail.message) 
-    });
-  }
-  req.body = value;
-  next();
-};
-
-const validateAssetUpdate = (req, res, next) => {
-  const { error, value } = assetUpdateSchema.validate(req.body, validateOptions);
-  if (error) {
-    return res.status(400).json({ 
-      error: 'Validation error', 
-      details: error.details.map(detail => detail.message) 
-    });
-  }
-  req.body = value;
-  next();
-};
-
-const validateUserRegistration = (req, res, next) => {
-  const { error, value } = userRegistrationSchema.validate(req.body, validateOptions);
-  if (error) {
-    return res.status(400).json({ 
-      error: 'Validation error', 
-      details: error.details.map(detail => detail.message) 
-    });
-  }
-  req.body = value;
-  next();
-};
-
-const validateUserLogin = (req, res, next) => {
-  const { error, value } = userLoginSchema.validate(req.body, validateOptions);
-  if (error) {
-    return res.status(400).json({ 
-      error: 'Validation error', 
-      details: error.details.map(detail => detail.message) 
-    });
-  }
-  req.body = value;
-  next();
-};
-
-const validatePurchase = (req, res, next) => {
-  const { error, value } = purchaseSchema.validate(req.body, validateOptions);
-  if (error) {
-    return res.status(400).json({ 
-      error: 'Validation error', 
-      details: error.details.map(detail => detail.message) 
-    });
-  }
-  req.body = value;
-  next();
-};
-
-const validateBid = (req, res, next) => {
-  const { error, value } = bidSchema.validate(req.body, validateOptions);
-  if (error) {
-    return res.status(400).json({ 
-      error: 'Validation error', 
-      details: error.details.map(detail => detail.message) 
-    });
-  }
-  req.body = value;
-  next();
-};
-
-const validateValidatorApplication = (req, res, next) => {
-  const { error, value } = validatorApplicationSchema.validate(req.body, validateOptions);
-  if (error) {
-    return res.status(400).json({ 
-      error: 'Validation error', 
-      details: error.details.map(detail => detail.message) 
-    });
-  }
-  req.body = value;
-  next();
-};
 
 const validate = (schema) => {
   return (req, res, next) => {
-    const { error, value } = schema.validate(req.body, validateOptions);
+    const { error, value } = schema.validate(req.body || {}, validateOptions);
     if (error) {
-      return res.status(400).json({ 
-        error: 'Validation error', 
-        details: error.details.map(detail => detail.message) 
-      });
+      return sendError(res, 400, 'VALIDATION_ERROR', 'Validation error', error.details.map(detail => detail.message));
     }
     req.body = value;
     next();
   };
 };
 
+const validateAsset = validate(assetSchema);
+const validateAssetCreate = validate(assetCreateSchema);
+const validateAssetUpdate = validate(assetUpdateSchema);
+const validateUserRegistration = validate(userRegistrationSchema);
+const validateUserLogin = validate(userLoginSchema);
+const validateWalletNonce = validate(walletNonceSchema);
+const validateWalletVerify = validate(walletVerifySchema);
+const validatePurchase = validate(purchaseSchema);
+const validateBid = validate(bidSchema);
+const validateValidatorApplication = validate(validatorApplicationSchema);
+
 module.exports = {
   validateAsset,
+  validateAssetCreate,
   validateAssetUpdate,
+  validateWalletNonce,
+  validateWalletVerify,
   validateUserRegistration,
   validateUserLogin,
   validatePurchase,
@@ -235,7 +195,10 @@ module.exports = {
   validate,
   schemas: {
     assetSchema,
+    assetCreateSchema,
     assetUpdateSchema,
+    walletNonceSchema,
+    walletVerifySchema,
     userRegistrationSchema,
     userLoginSchema,
     purchaseSchema,

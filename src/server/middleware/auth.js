@@ -1,62 +1,78 @@
-const jwt = require('jsonwebtoken');
+const { verifyAccessToken } = require('../services/tokenService');
+const { findUserById, toRequestUser } = require('../services/identityService');
+const { sendError } = require('../utils/httpErrors');
 
-function getJwtSecret() {
-  const secret = process.env.JWT_SECRET;
-  if (!secret || secret === 'fallback-secret') {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('JWT_SECRET must be configured');
-    }
-    return 'dev-only-insecure-secret';
+// reads "Authorization: Bearer <token>" and returns { user }, { error } or {} (no token)
+function getUserFromToken(req) {
+  const authHeader = req.headers['authorization'];
+  if (!authHeader) {
+    return {};
   }
-  return secret;
+
+  const [type, token] = authHeader.split(' ');
+  if (type !== 'Bearer' || !token) {
+    return { error: { code: 'INVALID_TOKEN', message: 'Authorization header must be: Bearer <token>' } };
+  }
+
+  let payload;
+  try {
+    payload = verifyAccessToken(token);
+  } catch (err) {
+    if (err.name === 'TokenExpiredError') {
+      return { error: { code: 'TOKEN_EXPIRED', message: 'Token expired, please sign in again' } };
+    }
+    return { error: { code: 'INVALID_TOKEN', message: 'Invalid token' } };
+  }
+
+  // load user from db, so roles are always up to date
+  const user = findUserById(payload.sub);
+  if (!user) {
+    return { error: { code: 'INVALID_TOKEN', message: 'User not found' } };
+  }
+  return { user: toRequestUser(user) };
+}
+
+function sendUnauthorized(res, code, message) {
+  res.set('WWW-Authenticate', 'Bearer');
+  return sendError(res, 401, code, message);
 }
 
 const authenticateToken = (req, res, next) => {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
-
-  if (!token) {
-    return res.status(401).json({ error: 'Access token required' });
+  const { user, error } = getUserFromToken(req);
+  if (error) {
+    return sendUnauthorized(res, error.code, error.message);
   }
-
-  jwt.verify(token, getJwtSecret(), (err, user) => {
-    if (err) {
-      return res.status(403).json({ error: 'Invalid or expired token' });
-    }
-    req.user = user;
-    next();
-  });
+  if (!user) {
+    return sendUnauthorized(res, 'AUTH_REQUIRED', 'Sign in required');
+  }
+  req.user = user;
+  next();
 };
 
+// guest is ok, but a wrong token still gets 401
 const optionalAuth = (req, res, next) => {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
-
-  if (!token) {
-    return next();
+  const { user, error } = getUserFromToken(req);
+  if (error) {
+    return sendUnauthorized(res, error.code, error.message);
   }
-
-  jwt.verify(token, getJwtSecret(), (err, user) => {
-    if (!err) {
-      req.user = user;
-    }
-    next();
-  });
+  if (user) {
+    req.user = user;
+  }
+  next();
 };
 
 // Role-based authorization middleware
 const requireRole = (roles) => {
   return (req, res, next) => {
     if (!req.user) {
-      return res.status(401).json({ error: 'Authentication required' });
+      return sendError(res, 401, 'AUTH_REQUIRED', 'Sign in required');
     }
 
-    // In a real app, you would check user roles from database
     const userRoles = req.user.roles || ['buyer'];
     const hasRequiredRole = roles.some(role => userRoles.includes(role));
 
     if (!hasRequiredRole) {
-      return res.status(403).json({ error: 'Insufficient permissions' });
+      return sendError(res, 403, 'FORBIDDEN', 'Insufficient permissions');
     }
 
     next();

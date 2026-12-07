@@ -1,9 +1,9 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../models/database');
-const { validateAssetUpdate } = require('../middleware/validation');
-const { authenticateToken, optionalAuth } = require('../middleware/auth');
-const { testConfig } = require('../config');
+const { validateAssetCreate, validateAssetUpdate } = require('../middleware/validation');
+const { authenticateToken } = require('../middleware/auth');
+const { sendError } = require('../utils/httpErrors');
 
 // Get all assets with optional filters
 router.get('/', (req, res) => {
@@ -82,50 +82,45 @@ router.get('/:id', (req, res) => {
   }
 });
 
-// Create new asset
-router.post('/', optionalAuth, (req, res) => {
+// Create new asset (only for signed in users)
+router.post('/', authenticateToken, validateAssetCreate, (req, res) => {
   try {
-    const title = String(req.body.title || '').trim();
-    const description = String(req.body.description || '').trim();
-    const priceAmount = Number(req.body.price?.amount ?? req.body.value ?? 0);
-    if (title.length < 3 || description.length < 10 || !Number.isFinite(priceAmount) || priceAmount <= 0) {
-      return res.status(400).json({ error: 'Valid title, description, and price are required' });
-    }
+    const data = req.body;
 
-    const ownerId = req.user?.userId || req.body.owner?.id || 'guest';
-    const imageUrl = req.body.imageUrl || req.body.images?.[0] || '';
+    // owner always comes from the token, not from the request body
+    const owner = {
+      id: req.user.id,
+      name: req.user.name || req.user.email || req.user.walletAddress,
+      walletAddress: req.user.walletAddress
+    };
+    const imageUrl = data.imageUrl || data.images[0] || '';
+
     const asset = db.createAsset({
-      title,
-      description,
-      category: req.body.category || 'other',
+      title: data.title,
+      description: data.description,
+      category: data.category,
       imageUrl,
-      images: Array.isArray(req.body.images) && req.body.images.length ? req.body.images : (imageUrl ? [imageUrl] : []),
-      price: {
-        amount: priceAmount,
-        currency: req.body.price?.currency || 'USDT'
-      },
-      tokenization: req.body.tokenization || {
+      images: data.images.length ? data.images : (imageUrl ? [imageUrl] : []),
+      price: data.price,
+      tokenization: data.tokenization || {
         type: 'whole',
         totalTokens: 1,
         availableTokens: 1,
-        pricePerToken: priceAmount
+        pricePerToken: data.price.amount
       },
-      listingType: req.body.listingType || 'fixed',
-      owner: req.body.owner || {
-        id: ownerId,
-        name: req.user?.email || 'Guest'
-      },
-      ownerId,
-      status: req.body.status || 'pending',
-      isVerified: Boolean(req.body.isVerified),
-      tokenId: req.body.tokenId,
-      value: priceAmount
+      listingType: data.listingType,
+      owner,
+      ownerId: owner.id,
+      status: 'pending',
+      isVerified: false,
+      tokenId: data.tokenId,
+      value: data.price.amount
     });
 
     res.status(201).json(asset);
   } catch (error) {
     console.error('Error creating asset:', error);
-    res.status(500).json({ error: 'Failed to create asset' });
+    sendError(res, 500, 'INTERNAL_ERROR', 'Failed to create asset');
   }
 });
 

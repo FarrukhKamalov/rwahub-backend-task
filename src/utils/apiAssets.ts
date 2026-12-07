@@ -1,4 +1,5 @@
 import { API_BASE_URL } from '@/utils/apiBase';
+import { apiFetch } from '@/utils/apiClient';
 
 export function normalizeAsset(raw: any) {
   const priceAmount = Number(raw?.price?.amount ?? raw?.value ?? 0);
@@ -43,8 +44,12 @@ export async function fetchAssetByIdFromApi(id: string) {
   return normalizeAsset(await response.json());
 }
 
+// owner is not sent, the API takes it from the token
 export async function createAssetOnApi(asset: any) {
   const description = String(asset.description || '');
+  const images = Array.isArray(asset.images)
+    ? asset.images.filter((url: string) => typeof url === 'string' && url.startsWith('http'))
+    : [];
   const payload = {
     title: asset.title,
     description: description.length >= 10 ? description : `${description} tokenized asset`.trim(),
@@ -55,21 +60,10 @@ export async function createAssetOnApi(asset: any) {
     imageUrl: typeof asset.imageUrl === 'string' && asset.imageUrl.startsWith('http')
       ? asset.imageUrl
       : 'https://images.pexels.com/photos/9978722/pexels-photo-9978722.jpeg',
-    images: Array.isArray(asset.images) ? asset.images.filter((url: string) => typeof url === 'string' && url.startsWith('http')) : [],
-    owner: asset.owner,
-    status: asset.status,
-    isVerified: asset.isVerified,
+    images,
     tokenId: asset.tokenId,
-    value: asset.value ?? asset.price?.amount,
   };
 
-  const response = await fetch(`${API_BASE_URL}/assets`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok) {
-    throw new Error('Failed to create asset');
-  }
-  return normalizeAsset(await response.json());
+  const created = await apiFetch('/assets', { method: 'POST', body: JSON.stringify(payload) });
+  return normalizeAsset(created);
 }

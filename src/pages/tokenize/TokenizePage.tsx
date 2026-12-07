@@ -12,6 +12,11 @@ import { useValidatorStore } from '@/store/validatorStore';
 import { useAuthStore } from '@/store/authStore';
 import { AssetCategory } from '@/types';
 import { createAssetOnChain, isOnChainConfigured } from '@/utils/onchain';
+import { ApiError } from '@/utils/apiClient';
+
+type ApiResult =
+  | { kind: 'success'; assetId: string; ownerId: string; ownerName?: string }
+  | { kind: 'error'; status: number; code?: string; message: string };
 
 interface FormData {
   title: string;
@@ -44,6 +49,10 @@ export default function TokenizePage() {
   const addAsset = useMockDataStore((state) => state.addAsset);
   const { validators, fetchValidators } = useValidatorStore();
   const user = useAuthStore((state) => state.user);
+  const token = useAuthStore((state) => state.token);
+  const openAuthModal = useAuthStore((state) => state.openAuthModal);
+  const [apiResult, setApiResult] = useState<ApiResult | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     fetchValidators();
@@ -83,6 +92,9 @@ export default function TokenizePage() {
   });
 
   const handleSubmit = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    setApiResult(null);
     try {
       setStep(3); // Ensure we're on the final step
       
@@ -100,7 +112,8 @@ export default function TokenizePage() {
 
       let tokenId = `demo-${Date.now()}`;
       let status: 'pending' | 'validated' = 'pending';
-      if (onChain) {
+      // guest: skip on-chain step, the API will return 401
+      if (onChain && token) {
         const chainResult = await createAssetOnChain({
           title: formData.title || 'Untitled asset',
           description: formData.description || 'No description',
@@ -113,7 +126,7 @@ export default function TokenizePage() {
         }
       }
 
-      addAsset({
+      const created = await addAsset({
         id: `user-${Date.now()}`,
         title: formData.title || 'Untitled asset',
         description: formData.description || 'No description',
@@ -124,8 +137,8 @@ export default function TokenizePage() {
         createdAt: new Date(),
         updatedAt: new Date(),
         owner: {
-          id: user?.wallet?.address || user?.id || 'me',
-          name: user?.name || 'You',
+          id: user?.id || '',
+          name: user?.name || '',
           rating: 5,
         },
         tokenization: {
@@ -142,7 +155,13 @@ export default function TokenizePage() {
         tokenId,
       });
 
-      toast.success(onChain ? 'Asset created on-chain' : 'Asset saved in demo mode', {
+      setApiResult({
+        kind: 'success',
+        assetId: created.id,
+        ownerId: created.owner?.id,
+        ownerName: created.owner?.name,
+      });
+      toast.success(`201 Created: asset saved, owner ${created.owner?.name || created.owner?.id}`, {
         id: 'ipfs-upload'
       });
 
@@ -154,11 +173,15 @@ export default function TokenizePage() {
           : 'Your asset has been submitted for validation.',
       });
 
-      navigate('/dashboard');
     } catch (error) {
       console.error('Submission error:', error);
-      
-      // Show error notification
+
+      if (error instanceof ApiError) {
+        setApiResult({ kind: 'error', status: error.status, code: error.code, message: error.message });
+        toast.error(`${error.status}: ${error.message}`, { id: 'ipfs-upload' });
+        return;
+      }
+
       toast.error('Failed to upload asset', {
         id: 'ipfs-upload'
       });
@@ -168,6 +191,8 @@ export default function TokenizePage() {
         title: 'Submission Failed',
         message: 'There was an error submitting your asset. Please try again.',
       });
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -190,6 +215,37 @@ export default function TokenizePage() {
             ? 'Uploads go to Pinata IPFS. Deploy contracts (`npm run deploy:local`) to verify Solidity in this page.'
             : 'Demo mode until you run `npm run chain` and `npm run deploy:local`. Then refresh and submit again to verify on-chain.'}
         </p>
+
+        {!token && (
+          <p className="mb-6 text-sm rounded-lg px-4 py-3 bg-neutral-100 text-neutral-700">
+            You are not signed in. Sign in to create an asset.
+          </p>
+        )}
+
+        {apiResult?.kind === 'success' && (
+          <div role="status" className="mb-6 rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">
+            <p className="font-semibold">201 Created: asset {apiResult.assetId}</p>
+            <p>
+              Owner: {apiResult.ownerName} ({apiResult.ownerId})
+            </p>
+            <button type="button" onClick={() => navigate('/dashboard')} className="mt-2 font-medium underline">
+              Go to dashboard
+            </button>
+          </div>
+        )}
+
+        {apiResult?.kind === 'error' && (
+          <div role="alert" className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+            <p className="font-semibold">
+              {apiResult.status} {apiResult.code ? `${apiResult.code}: ` : ''}{apiResult.message}
+            </p>
+            {apiResult.status === 401 && (
+              <button type="button" onClick={openAuthModal} className="mt-2 font-medium underline">
+                Sign in, then submit again
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Progress Steps */}
         <div className="flex justify-between mb-12">
@@ -439,8 +495,9 @@ export default function TokenizePage() {
             <Button
               onClick={() => step < 3 ? setStep(step + 1) : handleSubmit()}
               className="ml-auto"
+              disabled={submitting}
             >
-              {step === 3 ? 'Submit for Validation' : 'Next'}
+              {step === 3 ? (submitting ? 'Submitting...' : 'Submit for Validation') : 'Next'}
             </Button>
           </div>
         </motion.div>

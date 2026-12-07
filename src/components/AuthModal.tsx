@@ -1,10 +1,10 @@
-import React, { useEffect, useCallback } from 'react';
+import React, { useEffect, useCallback, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X, Wallet } from 'lucide-react';
 import { Button } from './ui/Button';
 import { useAuthStore } from '@/store/authStore';
 import { AnimatedLogo } from './AnimatedLogo';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -12,14 +12,20 @@ interface AuthModalProps {
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
-  const { connectWallet, loading, error, clearError, isAuthenticated } = useAuthStore();
+  const { connectWallet, login, loading, error, clearError, isAuthenticated } = useAuthStore();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const navigate = useNavigate();
+  const location = useLocation();
 
   const goToDashboard = useCallback(() => {
     onClose();
     useAuthStore.getState().closeAuthModal();
-    navigate('/dashboard', { replace: true });
-  }, [navigate, onClose]);
+    // stay on the same page (e.g. asset creation), only go to dashboard from home
+    if (location.pathname === '/') {
+      navigate('/dashboard', { replace: true });
+    }
+  }, [navigate, onClose, location.pathname]);
 
   useEffect(() => {
     if (isOpen && isAuthenticated) {
@@ -54,6 +60,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
     clearError();
     const ok = await connectWallet();
     if (ok || useAuthStore.getState().isAuthenticated) {
+      goToDashboard();
+    }
+  };
+
+  // Email login
+  const handleEmailSignIn = async (event: React.FormEvent) => {
+    event.preventDefault();
+    clearError();
+    await login(email, password);
+    if (useAuthStore.getState().isAuthenticated) {
       goToDashboard();
     }
   };
@@ -108,10 +124,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
                       id="modal-title"
                       className="text-[28px] font-bold text-blue-700"
                     >
-                      Connect Wallet
+                      Sign In
                     </h2>
                     <p className="text-base text-neutral-600">
-                      Connect your wallet to access the platform
+                      Sign a message with your wallet, or use email
                     </p>
                   </div>
 
@@ -127,6 +143,34 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
                     >
                       {loading ? 'Connecting...' : 'Continue with Wallet'}
                     </Button>
+                    <div className="flex items-center gap-3 text-xs text-neutral-400">
+                      <span className="h-px flex-1 bg-neutral-200" />or<span className="h-px flex-1 bg-neutral-200" />
+                    </div>
+                    <form onSubmit={handleEmailSignIn} className="space-y-3">
+                      <input
+                        type="email"
+                        required
+                        autoComplete="email"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="Email"
+                        aria-label="Email"
+                        className="input w-full"
+                      />
+                      <input
+                        type="password"
+                        required
+                        autoComplete="current-password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Password"
+                        aria-label="Password"
+                        className="input w-full"
+                      />
+                      <Button type="submit" fullWidth variant="outline" disabled={loading}>
+                        {loading ? 'Signing in...' : 'Sign in with Email'}
+                      </Button>
+                    </form>
                     {error && (
                       <div
                         className="bg-red-50 border border-red-200 text-red-600 p-3 rounded-lg text-sm flex items-center justify-between"
@@ -135,13 +179,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
                         <span>{error}</span>
                         <button
                           type="button"
-                          onClick={() => {
-                            clearError();
-                            handleWeb3Connect();
-                          }}
+                          onClick={clearError}
                           className="text-red-600 hover:text-red-800 font-medium"
                         >
-                          Retry
+                          Dismiss
                         </button>
                       </div>
                     )}

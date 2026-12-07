@@ -7,6 +7,7 @@
     "dev:frontend": "node scripts/require-env.js && vite",
     "dev:backend": "node scripts/require-env.js && nodemon src/server/server.js",
     "start": "node scripts/require-env.js && node src/server/server.js",
+    "test": "jest tests/authIdentity.test.js",
     "build": "node scripts/require-env.js && vite build",
     "compile": "hardhat compile",
     "chain": "hardhat node",

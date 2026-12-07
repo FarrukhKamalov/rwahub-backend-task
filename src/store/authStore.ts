@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { ethers } from 'ethers';
 import deployed from '@/config/contracts.json';
+import { apiFetch, ApiError, configureApiAuth } from '@/utils/apiClient';
 
 const PHAROS_DEVNET_CHAIN_ID = 50002;
 const PHAROS_DEVNET_HEX_CHAIN_ID = ethers.utils.hexValue(PHAROS_DEVNET_CHAIN_ID);
@@ -237,8 +238,42 @@ interface User {
   };
 }
 
+// response from /api/auth login, register and wallet verify
+interface ApiSession {
+  token: string;
+  tokenType: 'Bearer';
+  expiresIn: string;
+  user: {
+    id: string;
+    email: string | null;
+    name: string | null;
+    walletAddress: string | null;
+    roles: string[];
+    avatar?: string;
+  };
+}
+
+// API user -> User used in the UI
+const toClientUser = (apiUser: ApiSession['user'], wallet?: WalletData): User => ({
+  id: apiUser.id,
+  email: apiUser.email || undefined,
+  name: apiUser.name || undefined,
+  avatar_url: apiUser.avatar,
+  wallet,
+  roles: {
+    isBuyer: apiUser.roles.includes('buyer'),
+    isSeller: apiUser.roles.includes('seller'),
+  },
+  stats: { totalPurchases: 0, totalSales: 0 },
+});
+
+const errorMessage = (error: unknown, fallback: string) =>
+  error instanceof ApiError ? error.message : (error as Error)?.message || fallback;
+
 interface AuthState {
   isAuthenticated: boolean;
+  // JWT from /api/auth
+  token: string | null;
   user: User | null;
   loading: boolean;
   error: string | null;
@@ -258,29 +293,14 @@ interface AuthState {
   toggleRole: (role: 'buyer' | 'seller', enabled: boolean) => Promise<void>;
   connectBankAccount: (accountDetails: any) => Promise<void>;
   clearError: () => void; // Added clearError to the interface
+  clearSession: () => void;
 }
-
-const mockUsers = [
-  {
-    id: '1',
-    email: 'demo@example.com',
-    password: 'password123',
-    name: 'Demo User',
-    roles: {
-      isBuyer: true,
-      isSeller: false,
-    },
-    stats: {
-      totalPurchases: 0,
-      totalSales: 0,
-    },
-  },
-];
 
 export const useAuthStore = create<AuthState>()(
   persist(
     (set, get) => ({
       isAuthenticated: false,
+      token: null,
       user: null,
       loading: false,
       error: null,
@@ -291,22 +311,19 @@ export const useAuthStore = create<AuthState>()(
       login: async (email: string, password: string) => {
         try {
           set({ loading: true, error: null });
-          await new Promise((resolve) => setTimeout(resolve, 1000));
-          const user = mockUsers.find(
-            (u) => u.email === email && u.password === password
-          );
-          if (!user) {
-            throw new Error('Invalid email or password');
-          }
-          const { password: _, ...userData } = user;
+          const session = await apiFetch<ApiSession>('/auth/login', {
+            method: 'POST',
+            body: JSON.stringify({ email, password }),
+          });
           set({
             isAuthenticated: true,
-            user: userData as User,
+            token: session.token,
+            user: toClientUser(session.user),
             loading: false,
           });
         } catch (error) {
           set({
-            error: (error as Error).message,
+            error: errorMessage(error, 'Sign in failed'),
             loading: false,
           });
         }
@@ -315,28 +332,19 @@ export const useAuthStore = create<AuthState>()(
       register: async (email: string, password: string, name: string) => {
         try {
           set({ loading: true, error: null });
-          await new Promise((resolve) => setTimeout(resolve, 1000));
-          const newUser = {
-            id: crypto.randomUUID(),
-            email,
-            name,
-            roles: {
-              isBuyer: true,
-              isSeller: false,
-            },
-            stats: {
-              totalPurchases: 0,
-              totalSales: 0,
-            },
-          };
+          const session = await apiFetch<ApiSession>('/auth/register', {
+            method: 'POST',
+            body: JSON.stringify({ email, password, name }),
+          });
           set({
             isAuthenticated: true,
-            user: newUser,
+            token: session.token,
+            user: toClientUser(session.user),
             loading: false,
           });
         } catch (error) {
           set({
-            error: (error as Error).message,
+            error: errorMessage(error, 'Registration failed'),
             loading: false,
           });
         }
@@ -354,6 +362,7 @@ export const useAuthStore = create<AuthState>()(
             console.log('No wallet connected, clearing state...');
             set({
               isAuthenticated: false,
+              token: null,
               user: null,
               error: null,
               loading: false,
@@ -455,7 +464,6 @@ export const useAuthStore = create<AuthState>()(
             formattedBalance = '0';
           }
 
-          const currentUser = get().user;
           const wallet = {
             address,
             isConnected: true,
@@ -463,14 +471,34 @@ export const useAuthStore = create<AuthState>()(
             chainId,
             balance: formattedBalance,
           };
-          const nextUser: User = currentUser
-            ? { ...currentUser, wallet }
-            : {
-                id: crypto.randomUUID(),
-                wallet,
-                roles: { isBuyer: true, isSeller: false },
-                stats: { totalPurchases: 0, totalSales: 0 },
-              };
+
+          // sign the message from the API and get a token
+          const challenge = await apiFetch<{ message: string }>('/auth/wallet/nonce', {
+            method: 'POST',
+            body: JSON.stringify({ address }),
+          });
+          // ask the wallet to sign the message (personal_sign)
+          const signParams = [
+            ethers.utils.hexlify(ethers.utils.toUtf8Bytes(challenge.message)),
+            address.toLowerCase(),
+          ];
+          let signature: string;
+          try {
+            signature = await requestWallet<string>(ethereum, 'personal_sign', signParams);
+          } catch (signError) {
+            // 4100: account not allowed on this network yet (e.g. after switching chain),
+            // ask the wallet to connect the account again and retry once
+            if (getNormalizedError(signError).code !== 4100) {
+              throw signError;
+            }
+            await requestWallet<string[]>(ethereum, 'eth_requestAccounts');
+            signature = await requestWallet<string>(ethereum, 'personal_sign', signParams);
+          }
+          const session = await apiFetch<ApiSession>('/auth/wallet/verify', {
+            method: 'POST',
+            body: JSON.stringify({ address, signature }),
+          });
+          const nextUser = toClientUser(session.user, wallet);
 
           safeOff(activeEthereumProvider, 'accountsChanged', accountsChangedHandler);
           safeOff(activeEthereumProvider, 'chainChanged', chainChangedHandler);
@@ -482,6 +510,12 @@ export const useAuthStore = create<AuthState>()(
             }
 
             const nextAddress = ethers.utils.getAddress(updatedAccounts[0]);
+            if (nextAddress !== get().user?.wallet?.address) {
+              // token is for the old account, so sign out
+              get().clearSession();
+              set({ error: 'Wallet account changed. Sign in again with the new account.' });
+              return;
+            }
             const e = getEthereum() || activeEthereumProvider;
             let nextBalance = '0';
             let nextChainId = get().user?.wallet?.chainId || 0;
@@ -547,6 +581,7 @@ export const useAuthStore = create<AuthState>()(
 
           set({
             isAuthenticated: true,
+            token: session.token,
             user: nextUser,
             loading: false,
             error:
@@ -556,9 +591,15 @@ export const useAuthStore = create<AuthState>()(
           });
           return true;
         } catch (error) {
+          if (error instanceof ApiError) {
+            set({ error: `Sign in failed: ${error.message}`, loading: false });
+            return false;
+          }
+          console.error('Wallet sign in error:', error);
           const normalized = getNormalizedError(error);
           const message = normalized.message.toLowerCase();
-          let errorMessage = 'Failed to connect wallet. Please try again.';
+          // show the real reason so it is easy to see what went wrong
+          let errorMessage = `Failed to connect wallet: ${normalized.message}`;
           if (normalized.code === 4001 || message.includes('rejected') || message.includes('denied')) {
             errorMessage = 'Wallet connection was rejected.';
           } else if (normalized.code === -32002 || message.includes('already processing')) {
@@ -611,6 +652,7 @@ export const useAuthStore = create<AuthState>()(
           activeEthereumProvider = null;
           set({
             isAuthenticated: false,
+            token: null,
             user: null,
             loading: false,
             error: null,
@@ -729,19 +771,33 @@ export const useAuthStore = create<AuthState>()(
       },
 
       clearError: () => set({ error: null }), // Implementation of clearError
+
+      clearSession: () => set({ isAuthenticated: false, token: null, user: null }),
     }),
     {
       name: 'auth-storage',
       partialize: (state) => ({
         isAuthenticated: state.isAuthenticated,
+        token: state.token,
         user: state.user,
       }),
       onRehydrateStorage: () => (state) => {
         if (state) {
           state.loading = false;
           state.error = null;
+          // old saved session without token -> signed out
+          if (!state.token) {
+            state.isAuthenticated = false;
+            state.user = null;
+          }
         }
       },
     }
   )
+);
+
+// apiFetch uses the token from this store, and clears it on 401
+configureApiAuth(
+  () => useAuthStore.getState().token,
+  () => useAuthStore.getState().clearSession()
 );

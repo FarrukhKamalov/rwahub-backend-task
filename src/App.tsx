@@ -1,5 +1,5 @@
 import React, { Suspense, useEffect, useRef, useState } from 'react';
-import { BrowserRouter as Router, Routes, Route, Navigate, Link, useNavigate, Outlet } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, Navigate, Link, useNavigate, useLocation, Outlet } from 'react-router-dom';
 import { Header } from './components/layout/Header';
 import { Footer } from './components/layout/Footer';
 import { DashboardLayout } from './components/layout/DashboardLayout';
@@ -69,6 +69,7 @@ function GlobalAuthModal() {
 
 function RedirectAfterAuth() {
   const navigate = useNavigate();
+  const location = useLocation();
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
   const [hydrated, setHydrated] = useState(() => useAuthStore.persist.hasHydrated());
   const wasAuthenticated = useRef<boolean | null>(null);
@@ -88,11 +89,12 @@ function RedirectAfterAuth() {
       wasAuthenticated.current = isAuthenticated;
       return;
     }
-    if (!wasAuthenticated.current && isAuthenticated) {
+    // after sign in go to dashboard only from home, other pages stay open
+    if (!wasAuthenticated.current && isAuthenticated && location.pathname === '/') {
       navigate('/dashboard', { replace: true });
     }
     wasAuthenticated.current = isAuthenticated;
-  }, [hydrated, isAuthenticated, navigate]);
+  }, [hydrated, isAuthenticated, navigate, location.pathname]);
 
   return null;
 }
@@ -162,11 +164,15 @@ function App() {
             <Route element={<DashboardLayout />}>
               <Route path="/dashboard" element={<DashboardPage />} />
               <Route path="/explorer" element={<AssetExplorerPage />} />
-              <Route path="/asset-creation" element={<TokenizePage />} />
               <Route path="/validators" element={<ValidatorsPage />} />
               <Route path="/profile" element={<ProfilePage />} />
               <Route path="/my-assets" element={<MyAssetsPage />} />
             </Route>
+          </Route>
+
+          {/* guests can open this page, the API returns 401 on submit */}
+          <Route element={<DashboardLayout />}>
+            <Route path="/asset-creation" element={<TokenizePage />} />
           </Route>
 
           <Route path="/tokenize" element={<Navigate to="/asset-creation" replace />} />
